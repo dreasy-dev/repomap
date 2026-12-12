@@ -3,18 +3,32 @@
 **A one-shot codebase index for AI coding agents.**
 
 Run it **once** in any project and it produces a structured, agent-readable
-knowledge base under `.cursor/index/`. Your AI agents read that instead of
+knowledge base under `.cursor/index/` and/or `.claude/index/`. Your AI agents read that instead of
 running `ls` / `grep` / `find` over and over to figure out *what is where, what
 to call, and how to run things*.
 
 - ⚡ **Fast** — pure Go, single binary, no CGO. ~750 files indexed in well under a second.
 - 🎯 **Precise for Go** — native `go/ast` parsing: symbols, signatures, call graph, routes.
 - 🧩 **Monorepo-aware** — detects every `go.mod` and `package.json` in the tree.
-- 🤖 **Agent workflow** — installs a Cursor rule so agents *consult and maintain* the index.
+- 🤖 **Agent workflow** — installs a Cursor and/or Claude Code rule so agents *consult and maintain* the index.
+- 🔀 **Cursor + Claude Code** — writes to `.cursor/`, `.claude/`, or both, depending on which exist.
 
 ---
 
-## What it generates (`.cursor/index/`)
+## Where it writes
+
+repomap picks the agent folder(s) automatically:
+
+| Repo has | Index written to | Rule installed by `init` |
+|---|---|---|
+| `.cursor/` only | `.cursor/index/` | `.cursor/rules/codebase-index.mdc` |
+| `.claude/` only | `.claude/index/` | `.claude/rules/codebase-index.md` |
+| both | both | both |
+| neither | `.cursor/index/` | `.cursor/rules/codebase-index.mdc` |
+
+`repomap check` checks every target and exits `1` if any is stale or missing.
+
+## What it generates (`<agent>/index/`)
 
 | File | Content |
 |---|---|
@@ -98,7 +112,7 @@ elsewhere (e.g. `repomap build ./my/project`).
 
 | Command | What it does |
 |---|---|
-| `repomap init` | Install the Cursor rule **and** build the first index |
+| `repomap init` | Install the agent rule(s) **and** build the first index |
 | `repomap build` | (Re)generate the index — run after big changes |
 | `repomap check` | Exit code `1` if files changed since the last build (stale) |
 
@@ -106,7 +120,7 @@ Typical first run:
 
 ```bash
 cd my-project
-repomap init      # sets up .cursor/rules/codebase-index.mdc + builds .cursor/index/
+repomap init      # sets up the rule(s) + builds the index in .cursor/ and/or .claude/
 ```
 
 Then later:
@@ -120,10 +134,11 @@ repomap check     # cheap freshness check (great in a git hook or CI)
 
 ## How AI agents use it
 
-`repomap init` installs `.cursor/rules/codebase-index.mdc` (an always-on Cursor
-rule) that instructs every agent to:
+`repomap init` installs an always-on rule — `.cursor/rules/codebase-index.mdc`
+for Cursor, `.claude/rules/codebase-index.md` for Claude Code — that instructs
+every agent to:
 
-1. **Read `.cursor/index/` before searching** the codebase.
+1. **Read its `index/` folder before searching** the codebase.
 2. Run `repomap check` if it suspects the index is stale.
 3. Run `repomap build` after adding/renaming/moving symbols, files, or routes.
 

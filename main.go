@@ -24,7 +24,38 @@ import (
 //go:embed assets/codebase-index.mdc
 var ruleTemplate string
 
-const outRel = ".cursor/index"
+// agentDirs are the agent config folders repomap knows how to feed.
+// The index is written to <dir>/index for every one that exists in the repo;
+// if none exists, it falls back to .cursor.
+var agentDirs = []string{".cursor", ".claude"}
+
+// targets returns the agent folders to write into, e.g. [".cursor", ".claude"].
+func targets(root string) []string {
+	var out []string
+	for _, d := range agentDirs {
+		if fi, err := os.Stat(filepath.Join(root, d)); err == nil && fi.IsDir() {
+			out = append(out, d)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{agentDirs[0]}
+	}
+	return out
+}
+
+func indexRel(dir string) string { return dir + "/index" }
+
+// writeAll renders the index into every target folder.
+func writeAll(root string, idx *model.Index) ([]string, error) {
+	var outs []string
+	for _, d := range targets(root) {
+		if err := render.Write(filepath.Join(root, indexRel(d)), idx); err != nil {
+			return outs, err
+		}
+		outs = append(outs, indexRel(d))
+	}
+	return outs, nil
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -43,17 +74,20 @@ func main() {
 	case "build":
 		idx, err := build(abs)
 		must(err)
-		must(render.Write(filepath.Join(abs, outRel), idx))
+		outs, err := writeAll(abs, idx)
+		must(err)
 		fmt.Printf("indexed %d files, %d symbols, %d endpoints, %d call edges → %s\n",
-			len(idx.Files), len(idx.Symbols), len(idx.Endpoints), len(idx.CallGraph), outRel)
+			len(idx.Files), len(idx.Symbols), len(idx.Endpoints), len(idx.CallGraph), strings.Join(outs, ", "))
 	case "check":
 		os.Exit(check(abs))
 	case "init":
-		must(initProject(abs))
+		rules, err := initProject(abs)
+		must(err)
 		idx, err := build(abs)
 		must(err)
-		must(render.Write(filepath.Join(abs, outRel), idx))
-		fmt.Println("installed rule + built index")
+		outs, err := writeAll(abs, idx)
+		must(err)
+		fmt.Printf("installed %s + built %s\n", strings.Join(rules, ", "), strings.Join(outs, ", "))
 	default:
 		usage()
 		os.Exit(2)
@@ -64,9 +98,12 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `repomap — one-shot codebase index for AI agents
 
 usage:
-  repomap build [path]   scan and write .cursor/index/
-  repomap check [path]   exit 1 if the index is stale
-  repomap init  [path]   install the Cursor rule, then build`)
+  repomap build [path]   scan and write <agent>/index/
+  repomap check [path]   exit 1 if any index is stale
+  repomap init  [path]   install the agent rule(s), then build
+
+<agent> is picked automatically: .cursor, .claude, or both if both exist
+(.cursor when neither exists).`)
 }
 
 func build(root string) (*model.Index, error) {
@@ -219,19 +256,6 @@ func goImportPath(modules []model.GoModuleInfo, fileRel string) string {
 }
 
 func check(root string) int {
-	metaPath := filepath.Join(root, outRel, ".meta.json")
-	raw, err := os.ReadFile(metaPath)
-	if err != nil {
-		fmt.Println("no index found — run `repomap build`")
-		return 1
-	}
-	var meta struct {
-		Hash string `json:"hash"`
-	}
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		fmt.Println("corrupt index metadata — run `repomap build`")
-		return 1
-	}
 	files, err := walk.Walk(root)
 	if err != nil {
 		fmt.Println(err)
@@ -242,20 +266,71 @@ func check(root string) int {
 		b, _ := os.ReadFile(f.Abs)
 		infos = append(infos, model.FileInfo{Path: f.Rel, Hash: hashBytes(b)})
 	}
-	if overallHash(infos) == meta.Hash {
-		fmt.Println("index is up to date")
-		return 0
+	current := overallHash(infos)
+
+	ts := targets(root)
+	code := 0
+	for _, d := range ts {
+		label := ""
+		if len(ts) > 1 {
+			label = indexRel(d) + ": "
+		}
+		raw, err := os.ReadFile(filepath.Join(root, indexRel(d), ".meta.json"))
+		if err != nil {
+			fmt.Println(label + "no index found — run `repomap build`")
+			code = 1
+			continue
+		}
+		var meta struct {
+			Hash string `json:"hash"`
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			fmt.Println(label + "corrupt index metadata — run `repomap build`")
+			code = 1
+			continue
+		}
+		if meta.Hash == current {
+			fmt.Println(label + "index is up to date")
+			continue
+		}
+		fmt.Println(label + "index is STALE — run `repomap build`")
+		code = 1
 	}
-	fmt.Println("index is STALE — run `repomap build`")
-	return 1
+	return code
 }
 
-func initProject(root string) error {
-	dir := filepath.Join(root, ".cursor", "rules")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+// initProject installs the always-on rule for every target agent folder:
+// .cursor/rules/codebase-index.mdc (Cursor) and/or .claude/rules/codebase-index.md
+// (Claude Code). Each rule points at its own folder's index.
+func initProject(root string) ([]string, error) {
+	var installed []string
+	for _, d := range targets(root) {
+		body := strings.ReplaceAll(ruleTemplate, ".cursor/index", indexRel(d))
+		name := "codebase-index.mdc"
+		if d == ".claude" {
+			body = stripFrontmatter(body) // Cursor-only keys; Claude loads rules/*.md always
+			name = "codebase-index.md"
+		}
+		dir := filepath.Join(root, d, "rules")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return installed, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			return installed, err
+		}
+		installed = append(installed, d+"/rules/"+name)
 	}
-	return os.WriteFile(filepath.Join(dir, "codebase-index.mdc"), []byte(ruleTemplate), 0o644)
+	return installed, nil
+}
+
+func stripFrontmatter(s string) string {
+	if !strings.HasPrefix(s, "---\n") {
+		return s
+	}
+	if i := strings.Index(s[4:], "\n---\n"); i >= 0 {
+		return strings.TrimLeft(s[4+i+5:], "\n")
+	}
+	return s
 }
 
 // detectProject scans the whole tree (monorepo-aware) for go.mod, package.json,
